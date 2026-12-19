@@ -478,15 +478,112 @@ static void set_label_markup(GtkWidget *label, const gchar *markup) {
     }
 }
 
+/*
+ * Build a shape from the scaled Top artwork, not its bounding rectangle.
+ * Use row runs rather than individual pixels and keep alpha-zero holes.
+ */
+static cairo_region_t *top_alpha_region(GdkPixbuf *pixbuf, guint min_alpha) {
+    cairo_region_t *region = cairo_region_create();
+    gint width, height, stride, channels, y;
+    const guchar *pixels;
+
+    if (!pixbuf)
+        return region;
+
+    width = gdk_pixbuf_get_width(pixbuf);
+    height = gdk_pixbuf_get_height(pixbuf);
+    if (!gdk_pixbuf_get_has_alpha(pixbuf)) {
+        cairo_rectangle_int_t rect = {0, 0, width, height};
+        cairo_region_union_rectangle(region, &rect);
+        return region;
+    }
+
+    stride = gdk_pixbuf_get_rowstride(pixbuf);
+    channels = gdk_pixbuf_get_n_channels(pixbuf);
+    pixels = gdk_pixbuf_read_pixels(pixbuf);
+
+    for (y = 0; y < height; ++y) {
+        const guchar *row = pixels + (gsize)y * stride;
+        gint x = 0;
+
+        while (x < width) {
+            gint start;
+            while (x < width && row[(gsize)x * channels + channels - 1] < min_alpha)
+                ++x;
+            start = x;
+            while (x < width && row[(gsize)x * channels + channels - 1] >= min_alpha)
+                ++x;
+            if (x > start) {
+                cairo_rectangle_int_t rect = {start, y, x - start, 1};
+                cairo_region_union_rectangle(region, &rect);
+            }
+        }
+    }
+    return region;
+}
+
+static void update_top_shape(KesuPlugin *k) {
+    GdkWindow *window;
+    GdkPixbuf *pixbuf;
+    GdkScreen *screen;
+    gboolean rgba_composited;
+    cairo_region_t *visible;
+    cairo_region_t *input;
+
+    if (!k->top_window || !k->top_image ||
+        !gtk_widget_get_realized(k->top_window))
+        return;
+
+    window = gtk_widget_get_window(k->top_window);
+    if (!window)
+        return;
+
+    pixbuf = gtk_image_get_pixbuf(GTK_IMAGE(k->top_image));
+    screen = gtk_widget_get_screen(k->top_window);
+    rgba_composited = screen &&
+        gtk_widget_is_composited(k->top_window) &&
+        gtk_widget_get_visual(k->top_window) == gdk_screen_get_rgba_visual(screen);
+
+    /*
+     * With an RGBA compositor, keep every nonzero-alpha pixel, including
+     * antialiased edges. Without it, a binary shape is the fallback.
+     * Shape the input too so transparent corners don't consume clicks.
+     */
+    visible = top_alpha_region(pixbuf, rgba_composited ? 1 : 128);
+    input = top_alpha_region(pixbuf, rgba_composited ? 16 : 128);
+    gdk_window_shape_combine_region(window, visible, 0, 0);
+    gdk_window_input_shape_combine_region(window, input, 0, 0);
+    cairo_region_destroy(input);
+    cairo_region_destroy(visible);
+}
+
+static void on_top_surface_changed(GtkWidget *widget, gpointer data) {
+    KesuPlugin *k = data;
+    update_top_shape(k);
+    gtk_widget_queue_draw(widget);
+}
+
 static gboolean on_top_draw(GtkWidget *widget G_GNUC_UNUSED,
                             cairo_t *cr,
-                            gpointer data G_GNUC_UNUSED) {
+                            gpointer data) {
+    KesuPlugin *k = data;
+    GdkPixbuf *pixbuf = k->top_image
+        ? gtk_image_get_pixbuf(GTK_IMAGE(k->top_image)) : NULL;
+
     cairo_save(cr);
     cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
     cairo_set_source_rgba(cr, 0.0, 0.0, 0.0, 0.0);
     cairo_paint(cr);
+    if (pixbuf) {
+        cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
+        gdk_cairo_set_source_pixbuf(cr, pixbuf, 0, 0);
+        cairo_paint(cr);
+    }
     cairo_restore(cr);
-    return FALSE;
+
+    /* We painted the artwork ourselves. Don't allow GtkWindow's default
+     * draw handler to repaint a styled rectangular background over it. */
+    return TRUE;
 }
 
 static void create_top_window(KesuPlugin *k) {
@@ -511,11 +608,17 @@ static void create_top_window(KesuPlugin *k) {
     gtk_widget_set_app_paintable(k->top_window, TRUE);
 
     screen = gtk_widget_get_screen(GTK_WIDGET(k->plugin));
+    if (screen)
+        gtk_window_set_screen(GTK_WINDOW(k->top_window), screen);
     visual = screen ? gdk_screen_get_rgba_visual(screen) : NULL;
     if (visual)
         gtk_widget_set_visual(k->top_window, visual);
 
     g_signal_connect(k->top_window, "draw", G_CALLBACK(on_top_draw), k);
+    g_signal_connect_after(k->top_window, "realize",
+                           G_CALLBACK(on_top_surface_changed), k);
+    g_signal_connect(k->top_window, "composited-changed",
+                     G_CALLBACK(on_top_surface_changed), k);
 
     k->top_event_box = gtk_event_box_new();
     k->top_image = gtk_image_new();
@@ -647,6 +750,8 @@ static void set_state(KesuPlugin *k, const gchar *state) {
         gtk_widget_set_size_request(k->top_event_box, k->top_w, k->top_h);
         gtk_window_resize(GTK_WINDOW(k->top_window),
                           MAX(1, k->top_w), MAX(1, k->top_h));
+        update_top_shape(k);
+        gtk_widget_queue_draw(k->top_window);
         position_top_window(k);
     }
 }
